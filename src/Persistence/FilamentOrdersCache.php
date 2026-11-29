@@ -2,10 +2,11 @@
 
 declare(strict_types=1);
 
-namespace AIArmada\FilamentOrders\Support;
+namespace AIArmada\FilamentOrders\Persistence;
 
 use AIArmada\CommerceSupport\Contracts\OwnerScopeIdentifiable;
 use AIArmada\CommerceSupport\Persistence\OwnerCache;
+use AIArmada\CommerceSupport\Support\MoneyFormatter;
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Orders\Models\Order;
 use AIArmada\Orders\States\Canceled;
@@ -72,8 +73,6 @@ final class FilamentOrdersCache
         OwnerCache::forget($owner, 'filament-orders.stats.owner-only');
         OwnerCache::forget($owner, 'filament-orders.stats.with-global');
 
-        // A global order is included in every tenant's with-global view. Those
-        // keys cannot be enumerated safely; the short TTL bounds staleness.
     }
 
     /**
@@ -98,6 +97,8 @@ final class FilamentOrdersCache
         $nextMonth = $thisMonth->addMonth();
         $lastMonth = $thisMonth->subMonth();
 
+        $currency = MoneyFormatter::normalizeCurrency((string) config('orders.currency.default', 'MYR'));
+
         $statusNames = [
             'created' => Created::$name,
             'pending_payment' => PendingPayment::$name,
@@ -113,25 +114,27 @@ final class FilamentOrdersCache
             'payment_failed' => PaymentFailed::$name,
         ];
 
+        $revenueStatuses = [Canceled::$name, Refunded::$name, Returned::$name, Fraud::$name];
+        $revenueSql = 'paid_at IS NOT NULL AND currency = ? AND status NOT IN (?, ?, ?, ?)';
+
         $selects = [
-            'COUNT(*) AS total_orders',
             'SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END) AS today_orders',
             'SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END) AS yesterday_orders',
-            'SUM(CASE WHEN created_at >= ? AND created_at < ? AND paid_at IS NOT NULL THEN grand_total ELSE 0 END) AS today_revenue',
-            'SUM(CASE WHEN created_at >= ? AND created_at < ? AND paid_at IS NOT NULL THEN grand_total ELSE 0 END) AS yesterday_revenue',
+            'SUM(CASE WHEN created_at >= ? AND created_at < ? AND ' . $revenueSql . ' THEN grand_total ELSE 0 END) AS today_revenue',
+            'SUM(CASE WHEN created_at >= ? AND created_at < ? AND ' . $revenueSql . ' THEN grand_total ELSE 0 END) AS yesterday_revenue',
             'SUM(CASE WHEN status IN (?, ?) THEN 1 ELSE 0 END) AS pending_orders',
-            'SUM(CASE WHEN created_at >= ? AND created_at < ? AND paid_at IS NOT NULL THEN grand_total ELSE 0 END) AS monthly_revenue',
-            'SUM(CASE WHEN created_at >= ? AND created_at < ? AND paid_at IS NOT NULL THEN grand_total ELSE 0 END) AS last_month_revenue',
+            'SUM(CASE WHEN created_at >= ? AND created_at < ? AND ' . $revenueSql . ' THEN grand_total ELSE 0 END) AS monthly_revenue',
+            'SUM(CASE WHEN created_at >= ? AND created_at < ? AND ' . $revenueSql . ' THEN grand_total ELSE 0 END) AS last_month_revenue',
         ];
 
         $bindings = [
             $today, $tomorrow,
             $yesterday, $today,
-            $today, $tomorrow,
-            $yesterday, $today,
+            $today, $tomorrow, $currency, ...$revenueStatuses,
+            $yesterday, $today, $currency, ...$revenueStatuses,
             PendingPayment::$name, Processing::$name,
-            $thisMonth, $nextMonth,
-            $lastMonth, $thisMonth,
+            $thisMonth, $nextMonth, $currency, ...$revenueStatuses,
+            $lastMonth, $thisMonth, $currency, ...$revenueStatuses,
         ];
 
         foreach ($statusNames as $key => $statusName) {
